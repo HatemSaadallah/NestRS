@@ -53,8 +53,7 @@ default = ["http", "config"]
 full = [
     "http", "config", "database", "seaorm", "graphql", "ws", "mcp", "queue",
     "redis", "redis-queue", "redis-throttler", "redis-schedule", "seaorm-schedule",
-    "redis", "redis-queue", "redis-throttler", "redis-schedule", "sqs", "sqs-queue",
-    "sqs-listener",
+    "sqs", "sqs-queue", "sqs-listener",
     "schedule", "events", "authn", "authz",
     "oauth-client", "oauth-server", "oauth-resource", "social", "opentelemetry",
     "openapi", "health", "throttler", "server-timing", "guards", "pipes",
