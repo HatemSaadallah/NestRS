@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Runs each time an orb starts or wakes: the service names .agents/setup put in
+# /etc/hosts, in case the orb's start rewrote the file, and the development
+# services it enabled, started again if one is down. Never installs anything.
+set -euo pipefail
+
+if ! grep -q 'nestrs development services' /etc/hosts; then
+    echo '127.0.0.1 postgres valkey-standalone rustfs # nestrs development services' | sudo tee -a /etc/hosts >/dev/null
+fi
+
+for unit in postgresql@18-main nestrs-valkey nestrs-rustfs; do
+    if systemctl list-unit-files "$unit.service" >/dev/null 2>&1 && ! systemctl is-active -q "$unit"; then
+        echo "starting $unit"
+        sudo systemctl start --no-block "$unit"
+    fi
+done

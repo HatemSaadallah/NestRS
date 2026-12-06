@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb the way the dev container is prepared (.devcontainer/):
+# the pinned toolchain and the tools the Justfiles run, then Postgres, Valkey
+# and RustFS on TLS alone, each presenting the certificate
+# .devcontainer/scripts/issue-certificates.sh issues, reached by the names the
+# committed `.env` files use. The services are systemd units, so every orb
+# restored from the snapshot starts them. Safe to run again.
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo"
+
+# Versions the dev container pins (.devcontainer/Dockerfile, compose/*.yml).
+POSTGRES_MAJOR=18
+VALKEY_VERSION=9.1.3
+RUSTFS_VERSION=1.0.5
+ACTIONLINT_VERSION=1.7.12
+
+certs=/etc/nestrs-certs
+state=/var/lib/nestrs
+local_bin=$HOME/.local/bin
+mkdir -p "$local_bin"
+export PATH=$HOME/.cargo/bin:$local_bin:$PATH
+
+# A development default the compose file gives a service, read from there so
+# the two never drift: `compose_default RUSTFS_SECRET_KEY`.
+compose_default() {
+    sed -nE "s/^ *$1: \\\$\\{$1:-([^}]*)\\}.*/\\1/p" .devcontainer/compose/base.yml
+}
+
+step() { printf '\n==> %s\n' "$*"; }
+timed() {
+    local start=$SECONDS
+    "$@"
+    printf '    (%ss)\n' "$((SECONDS - start))"
+}
+
+arch=$(dpkg --print-architecture)
+case $arch in
+    amd64) uname_arch=x86_64 ;;
+    arm64) uname_arch=aarch64 ;;
+    *) echo "unsupported architecture $arch" >&2; exit 1 ;;
+esac
+
+apt_packages() {
+    local wanted=(mold build-essential cmake clang perl pkg-config libssl-dev
+        shellcheck openssl ca-certificates curl unzip jq gnupg)
+    local missing=()
+    for p in "${wanted[@]}"; do
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
+    done
+    if ! dpkg-query -W -f='${Status}' "postgresql-$POSTGRES_MAJOR" 2>/dev/null | grep -q 'install ok installed'; then
+        missing+=("postgresql-$POSTGRES_MAJOR")
+        if [ ! -f /etc/apt/sources.list.d/pgdg.sources ]; then
+            # shellcheck source=/dev/null
+            . /etc/os-release
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl -fsSL --compressed -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+                https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            printf 'Types: deb\nURIs: https://apt.postgresql.org/pub/repos/apt\nSuites: %s-pgdg\nComponents: main\nSigned-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc\n' \
+                "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/pgdg.sources >/dev/null
+        fi
+        # The cluster is created below, with the dev container's role and settings.
+        sudo install -d /etc/postgresql-common
+        echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.conf >/dev/null
+    fi
+    if [ ${#missing[@]} -gt 0 ]; then
+        echo "installing ${missing[*]}"
+        sudo apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+    else
+        echo "all present"
+    fi
+}
+
+rust_toolchain() {
+    if ! command -v rustup >/dev/null; then
+        curl --proto '=https' --tlsv1.2 -sSf --compressed https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+    fi
+    # Reads rust-toolchain.toml: the channel and its components.
+    rustup toolchain install --profile minimal
+    rustup show active-toolchain
+}
+
+cargo_tools() {
+    if ! command -v cargo-binstall >/dev/null; then
+        curl -fsSL --compressed https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+    fi
+    local tools=(just:just cargo-nextest:cargo-nextest cargo-deny:cargo-deny cargo-hack:cargo-hack zizmor:zizmor)
+    local missing=()
+    for t in "${tools[@]}"; do
+        command -v "${t#*:}" >/dev/null || missing+=("${t%%:*}")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        cargo binstall --no-confirm --locked "${missing[@]}"
+    else
+        echo "all present"
+    fi
+    if ! actionlint -version 2>/dev/null | grep -qx "$ACTIONLINT_VERSION"; then
+        local tmp archive="actionlint_${ACTIONLINT_VERSION}_linux_${arch}.tar.gz"
+        tmp=$(mktemp -d)
+        (
+            cd "$tmp"
+            curl -fsSLO --compressed "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+            curl -fsSL --compressed "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_checksums.txt" \
+                | grep " ${archive}\$" | sha256sum -c - >/dev/null
+            tar -xzf "$archive" -C "$local_bin" actionlint
+        )
+        rm -rf "$tmp"
+    fi
+}
+
+cargo_dependencies() {
+    cargo fetch --locked
+    (cd demo && cargo fetch --locked)
+}
+
+test_build() {
+    # Every test binary `just test`'s main run builds, so a new orb's first
+    # test run compiles only what its change touches. A tree that does not
+    # build still yields an orb: the agent sees the error on its own build.
+    cargo nextest run --workspace --no-run --cargo-quiet \
+        || echo "warning: the workspace's tests did not build; the orb starts without them" >&2
+}
+
+nestrs_cli() {
+    # The dev container's post-create step: `nestrs run` drives the demo. cargo
+    # rebuilds only when the CLI's sources moved.
+    cargo install --locked --path crates/nest-rs-cli --root "$HOME/.cargo" 2>&1 | tail -n 2
+}
+
+docs_dependencies() {
+    local stamp=docs/node_modules/.lock-sha256 sum
+    sum=$(sha256sum docs/package-lock.json | cut -d' ' -f1)
+    if [ "$(cat "$stamp" 2>/dev/null)" = "$sum" ]; then
+        echo "kept"
+        return
+    fi
+    (cd docs && npm ci --no-audit --no-fund --loglevel=error)
+    echo "$sum" >"$stamp"
+}
+
+certificates() {
+    local before after
+    before=$(sha256sum "$certs/ca.pem" 2>/dev/null || true)
+    sudo sh .devcontainer/scripts/issue-certificates.sh "$certs" | tail -n 1
+    after=$(sha256sum "$certs/ca.pem")
+    # The orb's services run as the orb's user and Postgres as postgres, not as
+    # the container uids the script hands each copy to.
+    sudo chown -R postgres:postgres "$certs/postgres"
+    sudo chown -R "$(id -u):$(id -g)" "$certs/valkey-standalone" "$certs/rustfs" "$certs/dev"
+    sudo install -m 0644 "$certs/ca.pem" /usr/local/share/ca-certificates/nestrs-development.crt
+    sudo update-ca-certificates >/dev/null
+    if [ "$before" != "$after" ]; then
+        certificates_changed=1
+    fi
+}
+
+host_names() {
+    # The names the committed `.env` files and test.just reach the services by.
+    if ! grep -q 'nestrs development services' /etc/hosts; then
+        echo '127.0.0.1 postgres valkey-standalone rustfs # nestrs development services' | sudo tee -a /etc/hosts >/dev/null
+    fi
+}
+
+postgres_server() {
+    local bin=/usr/lib/postgresql/$POSTGRES_MAJOR/bin
+    if ! pg_lsclusters -h 2>/dev/null | grep -q "^$POSTGRES_MAJOR main "; then
+        local pwfile
+        pwfile=$(sudo -u postgres mktemp)
+        compose_default POSTGRES_PASSWORD | sudo -u postgres tee "$pwfile" >/dev/null
+        sudo pg_createcluster "$POSTGRES_MAJOR" main --port 5432 -- \
+            --username="$(compose_default POSTGRES_USER)" --pwfile="$pwfile" \
+            --auth-local=trust --auth-host=scram-sha-256 >/dev/null
+        sudo rm -f "$pwfile"
+    fi
+    local conf=/etc/postgresql/$POSTGRES_MAJOR/main
+    sudo install -m 0644 -o postgres -g postgres .devcontainer/config/postgres/pg_hba.conf "$conf/pg_hba.conf"
+    # The dev container's server (.devcontainer/compose/base.yml), tuned for an
+    # ephemeral orb: speed over durability.
+    local setting
+    for setting in "listen_addresses=localhost" "ssl=on" \
+        "ssl_cert_file=$certs/postgres/server.pem" "ssl_key_file=$certs/postgres/server.key" \
+        "fsync=off" "synchronous_commit=off" "full_page_writes=off"; do
+        sudo pg_conftool -s "$POSTGRES_MAJOR" main set "${setting%%=*}" "${setting#*=}"
+    done
+    sudo systemctl enable --now "postgresql@$POSTGRES_MAJOR-main" >/dev/null 2>&1
+    if [ -n "${certificates_changed:-}" ]; then
+        sudo systemctl restart "postgresql@$POSTGRES_MAJOR-main"
+    else
+        sudo systemctl reload-or-restart "postgresql@$POSTGRES_MAJOR-main"
+    fi
+    for _ in $(seq 30); do
+        sudo -u postgres "$bin/pg_isready" -q -h /var/run/postgresql && break
+        sleep 1
+    done
+    local user db
+    user=$(compose_default POSTGRES_USER)
+    db=$(compose_default POSTGRES_DB)
+    if ! sudo -u postgres psql -h /var/run/postgresql -U "$user" -d postgres -tAc \
+        "SELECT 1 FROM pg_database WHERE datname = '$db'" | grep -q 1; then
+        sudo -u postgres "$bin/createdb" -h /var/run/postgresql -U "$user" "$db"
+    fi
+    echo "ready on 5432"
+}
+
+valkey_server() {
+    local dir=$HOME/.local/opt/valkey-$VALKEY_VERSION
+    if [ ! -x "$dir/bin/valkey-server" ]; then
+        local tmp archive="valkey-${VALKEY_VERSION}-noble-${uname_arch}.tar.gz"
+        tmp=$(mktemp -d)
+        (
+            cd "$tmp"
+            curl -fsSLO --compressed "https://download.valkey.io/releases/${archive}"
+            curl -fsSL --compressed "https://download.valkey.io/releases/${archive}.sha256" \
+                | awk '{print $1}' | sed "s|\$|  ${archive}|" | sha256sum -c - >/dev/null
+            mkdir -p "$dir"
+            tar -xzf "$archive" -C "$dir" --strip-components=1
+        )
+        rm -rf "$tmp"
+    fi
+    ln -sf "$dir/bin/valkey-server" "$dir/bin/valkey-cli" "$local_bin/"
+    sudo install -d -o "$(id -u)" -g "$(id -g)" "$state/valkey"
+    sudo tee /etc/systemd/system/nestrs-valkey.service >/dev/null <<EOF
+[Unit]
+Description=Valkey for nestrs (the dev container's valkey-standalone)
+After=network.target
+
+[Service]
+User=$(id -un)
+WorkingDirectory=$state/valkey
+ExecStart=$dir/bin/valkey-server --bind 127.0.0.1 ::1 --databases 32 --port 0 --tls-port 6379 \\
+    --tls-cert-file $certs/valkey-standalone/server.pem --tls-key-file $certs/valkey-standalone/server.key \\
+    --tls-ca-cert-file $certs/ca.pem --tls-auth-clients no --appendonly no --save ""
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    enable_service nestrs-valkey
+    for _ in $(seq 30); do
+        valkey-cli --tls --cacert "$certs/ca.pem" -h valkey-standalone ping 2>/dev/null | grep -q PONG && break
+        sleep 1
+    done
+    echo "ready on 6379"
+}
+
+rustfs_server() {
+    local dir=$HOME/.local/opt/rustfs-$RUSTFS_VERSION
+    if [ ! -x "$dir/rustfs" ]; then
+        local tmp archive="rustfs-linux-${uname_arch}-gnu-v${RUSTFS_VERSION}.zip"
+        tmp=$(mktemp -d)
+        (
+            cd "$tmp"
+            curl -fsSLO --compressed "https://github.com/rustfs/rustfs/releases/download/${RUSTFS_VERSION}/${archive}"
+            curl -fsSL --compressed "https://github.com/rustfs/rustfs/releases/download/${RUSTFS_VERSION}/SHA256SUMS" \
+                | grep " \*\?${archive}\$" | sed 's/ \*/  /' | sha256sum -c - >/dev/null
+            mkdir -p "$dir"
+            unzip -q -o "$archive" -d "$dir"
+        )
+        rm -rf "$tmp"
+        chmod +x "$dir/rustfs"
+    fi
+    sudo install -d -o "$(id -u)" -g "$(id -g)" "$state/rustfs"
+    sudo tee /etc/systemd/system/nestrs-rustfs.service >/dev/null <<EOF
+[Unit]
+Description=RustFS for nestrs (the dev container's rustfs)
+After=network.target
+
+[Service]
+User=$(id -un)
+Environment=RUSTFS_VOLUMES=$state/rustfs
+Environment=RUSTFS_ADDRESS=127.0.0.1:9000
+Environment=RUSTFS_CONSOLE_ENABLE=false
+Environment=RUSTFS_ACCESS_KEY=$(compose_default RUSTFS_ACCESS_KEY)
+Environment=RUSTFS_SECRET_KEY=$(compose_default RUSTFS_SECRET_KEY)
+Environment=RUSTFS_TLS_PATH=$certs/rustfs
+ExecStart=$dir/rustfs
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    enable_service nestrs-rustfs
+    for _ in $(seq 60); do
+        curl -fsS https://rustfs:9000/health >/dev/null 2>&1 && break
+        sleep 1
+    done
+    sh .devcontainer/scripts/create-bucket.sh https://rustfs:9000
+}
+
+enable_service() {
+    sudo systemctl daemon-reload
+    sudo systemctl enable "$1" >/dev/null 2>&1
+    if [ -n "${certificates_changed:-}" ] || ! systemctl is-active -q "$1"; then
+        sudo systemctl restart "$1"
+    fi
+}
+
+step "System packages";    timed apt_packages
+step "Rust toolchain";     timed rust_toolchain
+step "Cargo tools";        timed cargo_tools
+step "Certificates";       timed certificates
+step "Host names";         timed host_names
+step "Postgres";           timed postgres_server
+step "Valkey";             timed valkey_server
+step "RustFS";             timed rustfs_server
+step "Cargo dependencies"; timed cargo_dependencies
+step "Test build";         timed test_build
+step "nestrs CLI";         timed nestrs_cli
+step "Docs dependencies";  timed docs_dependencies
+step "Done"

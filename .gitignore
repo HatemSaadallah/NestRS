@@ -23,6 +23,9 @@ lcov.info
 # Claude Code local settings
 .claude/settings.local.json
 
+# Amp orb portals, written per orb
+.amp/portals/*
+
 # OS noise
 .DS_Store
 Thumbs.db
